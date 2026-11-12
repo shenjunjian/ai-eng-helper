@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.shenjj.edu.R
+import com.shenjj.edu.data.AppRepository
 import com.shenjj.edu.model.ChatMode
 import com.shenjj.edu.model.LearningGoals
 import com.shenjj.edu.model.StudyLevel
@@ -83,8 +84,13 @@ fun ProfileScreen(
     val auth by vm.auth.collectAsStateWithLifecycle()
     val user = (auth as? AuthState.SignedIn)?.user
 
-    var nickname by remember(user) { mutableStateOf(user?.nickname ?: "") }
-    var ageText by remember(user) { mutableStateOf((user?.age ?: 0).toString()) }
+    var nickname by remember(user) {
+        mutableStateOf(user?.nickname?.takeIf { it.isNotBlank() } ?: AppRepository.DEFAULT_NICKNAME)
+    }
+    // 老账号可能存着 age=0，这里回落到默认年龄，避免显示成「0」
+    var ageText by remember(user) {
+        mutableStateOf((user?.age?.takeIf { it > 0 } ?: AppRepository.DEFAULT_AGE).toString())
+    }
     var level by remember(user) { mutableStateOf(user?.level ?: StudyLevel.INTERMEDIATE) }
     var goals by remember(user) { mutableStateOf(user?.goals ?: emptyList()) }
     var teacherId by remember(user) {
@@ -301,17 +307,23 @@ fun ProfileScreen(
                 enabled = canSave,
                 onClick = {
                     scope.launch {
-                        vm.repository.saveProfile(
-                            nickname = nickname.trim(),
-                            age = ageValue,
-                            level = level,
-                            goals = goals,
-                            teacherId = teacherId,
-                            chatMode = chatMode,
-                            immersive = immersive,
-                        )
-                        toast.show("已保存")
-                        onBack()
+                        val saved = runCatching {
+                            vm.repository.saveProfile(
+                                nickname = nickname.trim(),
+                                age = ageValue,
+                                level = level,
+                                goals = goals,
+                                teacherId = teacherId,
+                                chatMode = chatMode,
+                                immersive = immersive,
+                            )
+                        }.getOrDefault(false)
+                        if (saved) {
+                            toast.show("已保存")
+                            onBack()
+                        } else {
+                            toast.show("保存失败，请重试", iconRes = R.drawable.ic_x)
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),

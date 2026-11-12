@@ -60,6 +60,9 @@ private fun Modifier.pressScale(pressed: Boolean, scale: Float): Modifier =
 /**
  * 胶囊按钮。[dark]=true 对应 .btn-dark（墨底白字），false 对应 .btn-ghost（白底描边墨字）；
  * [small] 对应 .btn-sm。[accent] 用于强调色底（充值等场景）。
+ *
+ * [fillWidth] 控制是否撑满可用宽度。行内使用（和别的控件同一个 Row）时必须传 false，
+ * 否则 fillMaxWidth 会抢走整行空间，把相邻控件压成 0 宽（登录页验证码框就是这样消失的）。
  */
 @Composable
 fun PillButton(
@@ -71,6 +74,7 @@ fun PillButton(
     accent: Boolean = false,
     enabled: Boolean = true,
     leadingRes: Int? = null,
+    fillWidth: Boolean = true,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -91,16 +95,27 @@ fun PillButton(
     } else {
         MaterialTheme.typography.labelLarge
     }
-    val tint = if (enabled) content else Muted
+    // 禁用态也要保证文字可读：深底按钮把底色压淡，但文字保持近白；
+    // 浅底按钮用实心 Muted 而不是同色系灰，避免"按钮上什么字都看不见"。
+    val disabledContainer = when {
+        accent -> com.shenjj.edu.ui.theme.Spark.copy(alpha = 0.35f)
+        dark -> Ink.copy(alpha = 0.28f)
+        else -> AppSurface
+    }
+    val tint = when {
+        enabled -> content
+        dark || accent -> Color.White.copy(alpha = 0.78f)
+        else -> Muted
+    }
 
     Row(
         modifier = modifier
-            .then(if (small) Modifier else Modifier.fillMaxWidth())
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
             .pressScale(pressed, PRESS_SCALE)
-            .background(if (enabled) container else container.copy(alpha = 0.4f), CircleShape)
+            .background(if (enabled) container else disabledContainer, CircleShape)
             .then(
                 if (dark || accent) Modifier
-                else Modifier.border(1.dp, Line, CircleShape)
+                else Modifier.border(1.dp, if (enabled) Line else Line.copy(alpha = 0.7f), CircleShape)
             )
             .clickable(
                 interactionSource = interaction,
@@ -151,6 +166,7 @@ fun GhostButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     small: Boolean = false,
+    fillWidth: Boolean = true,
 ) {
     PillButton(
         text = text,
@@ -159,6 +175,7 @@ fun GhostButton(
         dark = false,
         small = small,
         enabled = enabled,
+        fillWidth = fillWidth,
     )
 }
 

@@ -66,8 +66,8 @@ class AppRepository(
             val id = userDao.insert(
                 UserEntity(
                     phone = verified,
-                    nickname = "学习者",
-                    age = 0,
+                    nickname = DEFAULT_NICKNAME,
+                    age = DEFAULT_AGE,
                     level = StudyLevel.INTERMEDIATE.name,
                     defaultTeacherId = TeacherCatalog.DEFAULT_ID,
                     defaultChatMode = TeacherCatalog.byId(null).style.name,
@@ -92,7 +92,7 @@ class AppRepository(
         userDao.clearLogin()
     }
 
-    /** 保存学习档案（onboarding 或个人设置） */
+    /** 保存学习档案（onboarding 或个人设置）。返回 false 表示当前没有登录用户，保存未生效 */
     suspend fun saveProfile(
         nickname: String,
         age: Int,
@@ -101,8 +101,8 @@ class AppRepository(
         teacherId: String,
         chatMode: ChatMode? = null,
         immersive: Boolean? = null,
-    ) {
-        val user = userDao.currentUser() ?: return
+    ): Boolean {
+        val user = userDao.currentUser() ?: return false
         val now = System.currentTimeMillis()
         userDao.update(
             user.copy(
@@ -117,6 +117,7 @@ class AppRepository(
                 lastActiveAt = now,
             )
         )
+        return true
     }
 
     suspend fun updateSettingDefaults(
@@ -491,7 +492,9 @@ class AppRepository(
     private fun UserEntity.toUser() = User(
         id = id,
         phone = phone,
-        nickname = nickname,
+        // 兜底：早期注册写入的占位昵称「学习者」统一换成正式默认名
+        nickname = nickname.takeIf { it.isNotBlank() && it != LEGACY_DEFAULT_NICKNAME }
+            ?: DEFAULT_NICKNAME,
         age = age,
         level = StudyLevel.fromName(level),
         goals = if (goals.isBlank()) emptyList() else goals.split(","),
@@ -507,6 +510,19 @@ class AppRepository(
     companion object {
         /** 1 元 ≈ 2 分钟 → 每分钟 50 分 */
         const val CENTS_PER_MINUTE = 50
+
+        /**
+         * 新用户的默认昵称。取自「语言 / 说话」的英文词根 lingua（拉丁语「语言」），
+         * 短、文艺、且一眼能看出与英语学习的关联。
+         */
+        const val DEFAULT_NICKNAME = "Lingua"
+
+        /** 早期版本写入的占位昵称，读出时统一替换为 [DEFAULT_NICKNAME] */
+        const val LEGACY_DEFAULT_NICKNAME = "学习者"
+
+        /** 新用户的默认年龄 */
+        const val DEFAULT_AGE = 18
+
         private val DAY_FORMAT = SimpleDateFormat("yyyy-MM-dd", Locale.CHINA)
     }
 }

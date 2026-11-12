@@ -29,7 +29,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -38,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.shenjj.edu.R
+import com.shenjj.edu.data.AppRepository
 import com.shenjj.edu.model.LearningGoals
 import com.shenjj.edu.model.StudyLevel
 import com.shenjj.edu.model.TeacherCatalog
@@ -47,6 +47,7 @@ import com.shenjj.edu.ui.components.DarkButton
 import com.shenjj.edu.ui.components.LabeledField
 import com.shenjj.edu.ui.components.LocalToast
 import com.shenjj.edu.ui.components.NavBar
+import com.shenjj.edu.ui.components.StepperField
 import com.shenjj.edu.ui.components.TeacherAvatar
 import com.shenjj.edu.ui.nav.AuthState
 import com.shenjj.edu.ui.nav.appViewModel
@@ -56,8 +57,10 @@ import com.shenjj.edu.ui.theme.Ink2
 import com.shenjj.edu.ui.theme.Muted
 import com.shenjj.edu.ui.theme.Radii
 import com.shenjj.edu.ui.theme.Spark
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 学习档案（原型 onboarding）：昵称、年龄、英文水平、学习目标（多选）、默认 AI 老师。
@@ -79,8 +82,14 @@ fun OnboardingScreen(
     val auth by vm.auth.collectAsStateWithLifecycle()
     val current = (auth as? AuthState.SignedIn)?.user
 
-    var nickname by remember { mutableStateOf(current?.nickname ?: "") }
-    var age by remember { mutableStateOf(current?.age?.takeIf { it > 0 }?.toString() ?: "") }
+    // 昵称默认给一个与「语言 / 说话」相关的英文名，用户可直接改
+    var nickname by remember {
+        mutableStateOf(current?.nickname?.takeIf { it.isNotBlank() } ?: AppRepository.DEFAULT_NICKNAME)
+    }
+    // 年龄默认 18，用步进器微调
+    var age by remember {
+        mutableStateOf(current?.age?.takeIf { it > 0 } ?: AppRepository.DEFAULT_AGE)
+    }
     var level by remember { mutableStateOf(current?.level ?: StudyLevel.INTERMEDIATE) }
     var goals by remember { mutableStateOf(current?.goals ?: listOf(LearningGoals.ALL.first())) }
     var teacherId by remember { mutableStateOf(current?.defaultTeacherId ?: TeacherCatalog.ALL.first().id) }
@@ -90,7 +99,7 @@ fun OnboardingScreen(
     androidx.compose.runtime.LaunchedEffect(current?.id) {
         current?.let { u ->
             if (nickname.isBlank()) nickname = u.nickname
-            if (age.isBlank() && u.age > 0) age = u.age.toString()
+            if (age <= 0) age = AppRepository.DEFAULT_AGE
             if (u.goals.isNotEmpty()) goals = u.goals
             teacherId = u.defaultTeacherId
             level = u.level
@@ -122,15 +131,23 @@ fun OnboardingScreen(
                     .background(Color.White, groupShape)
                     .padding(vertical = 2.dp),
             ) {
-                LabeledField(label = "昵称", value = nickname, onValueChange = { nickname = it.take(12) })
-                CellDivider()
+                // 昵称：行内输入，无外框，只留一条下划线
                 LabeledField(
+                    label = "昵称",
+                    value = nickname,
+                    onValueChange = { nickname = it.take(12) },
+                    width = 150.dp,
+                    bordered = false,
+                    underline = true,
+                )
+                CellDivider()
+                // 年龄：数字步进器（－ 18 ＋）
+                StepperField(
                     label = "年龄",
                     value = age,
-                    onValueChange = { age = it.filter(Char::isDigit).take(3) },
-                    numeric = true,
-                    width = 90.dp,
-                    placeholder = "如 22",
+                    onValueChange = { age = it },
+                    min = 6,
+                    max = 99,
                 )
                 CellDivider()
                 LevelRow(level = level, onPick = { level = it })
@@ -167,29 +184,40 @@ fun OnboardingScreen(
             }
 
             DarkButton(
-                text = "开始开口",
-                enabled = !busy && nickname.isNotBlank() && age.isNotBlank(),
+                text = if (busy) "保存中…" else "开始开口",
+                enabled = !busy && nickname.isNotBlank(),
                 onClick = {
                     busy = true
                     scope.launch {
-                        vm.repository.saveProfile(
-                            nickname = nickname.trim(),
-                            age = age.toIntOrNull()?.coerceIn(6, 99) ?: 18,
-                            level = level,
-                            goals = goals,
-                            teacherId = teacherId,
-                        )
-                        // 等 auth 流刷新出 onboarded=true 再跳转，避免闪回本页
-                        val settled = snapshotFlow { vm.auth.value }
-                            .first { (it as? AuthState.SignedIn)?.user?.onboarded == true }
-                        onDone()
+                        val saved = runCatching {
+                            vm.repository.saveProfile(
+                                nickname = nickname.trim(),
+                                age = age,
+                                level = level,
+                                goals = goals,
+                                teacherId = teacherId,
+                            )
+                        }.getOrDefault(false)
+                        if (saved) {
+                            // 等 auth 流刷新出 onboarded=true 再跳转，避免闪回本页；
+                            // 最多等 1.5s，超时也照常跳，不会卡在原地。
+                            withTimeoutOrNull(1_500L) {
+                                vm.auth
+                                    .filterIsInstance<AuthState.SignedIn>()
+                                    .first { it.user.onboarded }
+                            }
+                            onDone()
+                        } else {
+                            busy = false
+                            toast.show("保存失败，请重试", iconRes = R.drawable.ic_x)
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
             if (nickname.isBlank()) {
                 Text(
-                    text = "请先填写昵称与年龄",
+                    text = "请先填写昵称",
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
                     color = Muted,
                     modifier = Modifier

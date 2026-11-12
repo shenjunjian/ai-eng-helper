@@ -108,6 +108,8 @@ fun LoginScreen(
             )
             GhostButton(
                 text = if (codeSent) "已发送" else "获取验证码",
+                // 行内按钮不能撑满宽度，否则会把左边的验证码输入框挤成 0 宽
+                fillWidth = false,
                 onClick = {
                     scope.launch {
                         vm.repository.sendCode(phone).fold(
