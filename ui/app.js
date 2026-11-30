@@ -249,7 +249,10 @@ const SCREENS = {
       const t = T(c.teacher);
       const L = (en, zhMeaning, type) => `<b class="wlink ${saved(en) ? 'saved' : ''}" onclick="saveWord('${en}','${zhMeaning}','${type || 'word'}')">${en}</b>`;
       const hideZh = state.immersive || !state.bilingual;
-      const m = (who, en, zh) => `<div class="msg ${who}${hideZh ? ' hide-zh' : ''}">${en}${zh ? `<span class="zh">${zh}</span>` : ''}</div>`;
+      // AI 气泡可双击打散收录；用户自己的话里没有值得收录的新词，不挂这个手势
+      const m = (who, en, zh) => `<div class="msg ${who}${hideZh ? ' hide-zh' : ''}"${
+        who === 'ai' ? ' ondblclick="scatterWords(this, event)"' : ''
+      }>${en}${zh ? `<span class="zh">${zh}</span>` : ''}</div>`;
 
       return `
       <div class="call-head">
@@ -285,7 +288,7 @@ const SCREENS = {
       </div>
 
       <div class="call-foot">
-        <p class="tiny" style="text-align:center">点对话里带下划线的词，收进单词本并记下来源会话</p>
+        <p class="tiny" style="text-align:center">点带下划线的词直接收录 · 双击 AI 字幕可拆词收录</p>
         <button class="hangup" onclick="hangup()" aria-label="挂断">${hangupIcon}</button>
       </div>`;
     }
@@ -322,7 +325,7 @@ const SCREENS = {
             return `<div class="word-cell" onclick="wordSheet('${x.id}')">
               <div style="flex:1;min-width:0">
                 <div class="row" style="gap:8px"><span class="word-en">${esc(x.en)}</span><span class="tag ${x.type === 'phrase' ? 'phrase' : ''} ${x.done ? 'done' : ''}">${x.done ? '已掌握' : x.type === 'phrase' ? '习语' : '单词'}</span></div>
-                <div class="word-zh">${esc(x.zh)}</div>
+                <div class="word-zh">${esc(zhMain(x.zh))}</div>
                 <div class="word-src">${I.chats}<span onclick="event.stopPropagation();openSession('${x.src}')" style="text-decoration:underline dotted">${s ? esc(s.title) : '已删除的会话'}</span> · ${ago(x.ts)}</div>
               </div>
               <span style="color:#C6CBD2;width:18px;height:18px;display:block">${I.chev}</span>
@@ -508,6 +511,7 @@ function go(id) {
   el.classList.add('active');
   renderTabs(scr.tab);
   closeSheet();
+  closeScatter();   // 切屏一律收掉打散遮罩：遮罩是通话页的浮层，不该跟到别的屏
   if (id === 'call') {
     // 计时跨重绘连续：只在同一次通话内递增
     if (!state.call) return;
@@ -529,7 +533,225 @@ function go(id) {
 let callTimer = null;
 
 /* ---------- 会话相关 ---------- */
-function saved(en) { return state.words.some(w => w.en === en); }
+// 与 Android 端 WordbookService 的查重口径一致：词条一律按小写比对，
+// 字幕里句首大写的 Dance 与 dance 是同一个词
+function saved(en) { return state.words.some(w => w.en.toLowerCase() === en.toLowerCase()); }
+
+/* ============================================================
+   打散字幕遮罩 —— 双击 AI 字幕，整句话被打散成漂浮的单词供选词。
+   逻辑对齐 Android 端 ui/components/WordScatterOverlay.kt。
+   ============================================================ */
+
+/**
+ * 按字母词切分：连字符与撇号算词内字符（carry-on / don't 不该拆成两半），标点天然丢弃。
+ * 用 Unicode 的 Latin 书写类而不是 [A-Za-z]：café / résumé / naïve 是一个词，
+ * 按 ASCII 切会把 café 打成 "caf" —— 收录进去就是个错词。Latin 类天然不含汉字，
+ * 所以字幕里混进的中文仍按分隔符处理。与 Android 端 splitCaptionTokens 同一口径。
+ */
+const SCATTER_TOKEN_RE = /[\p{Script=Latin}][\p{Script=Latin}'’\-]*/gu;
+
+/** 随机量以「词本身」为种子：同一句重开遮罩，每个词还在原来的倾角与高度，不会乱跳 */
+function seededRandom(text) {
+  let x = 0;
+  for (const c of text.toLowerCase()) x = (x * 31 + c.charCodeAt(0)) | 0;
+  x = Math.abs(x) % 2147483647 || 2087;
+  return () => (x = (x * 16807) % 2147483647) / 2147483647;
+}
+
+/** zh 字段的行格式（与 model/WordZh.kt 同一约定）：首行主释义，之后 标签|内容 */
+const PENDING_ZH = '__pending__';
+const zhMain = zh => {
+  if (!zh) return '';
+  if (zh === PENDING_ZH) return 'AI 正在生成释义…';
+  const line = zh.split('\n').map(s => s.trim()).find(s => s && !s.includes('|'));
+  return line ?? zh.split('|')[0].trim();
+};
+const zhSections = zh => {
+  if (!zh || zh === PENDING_ZH) return [];
+  return zh.split('\n')
+    .map(s => s.trim())
+    .filter(s => s.includes('|'))
+    .map(s => ({ k: s.slice(0, s.indexOf('|')).trim(), v: s.slice(s.indexOf('|') + 1).trim() }))
+    .filter(x => x.k && x.v);
+};
+
+/**
+ * 模拟全局「添加单词本」服务（Android 端 = WordDefinitionClient 调 qwen3.8-flash）：
+ * 释义分条写进 zh 一个字段，词根/近义/反义/搭配/例句齐全。
+ */
+const RICH_ZH = {
+  'flaky': 'adj. 不靠谱的；酥脆掉渣的\n释义|（人）说话不算数、爱放鸽子；（食物）一层层酥、一咬就碎\n词根|flake 薄片、碎屑 + -y 形容词后缀，字面是"像碎屑一样往下掉、抓不住"\n近义|unreliable、flighty、inconsistent\n反义|reliable、dependable\n搭配|a flaky friend 不靠谱的朋友；flaky pastry 酥皮\n例句|My roommate is so flaky — she canceled twice.（我室友太不靠谱了，放了我两次鸽子。）',
+  'worth it': "adj. 值得（这么花时间或花钱）\n释义|花出去的时间、钱、辛苦能换来相应的回报，口语里常单独成句\n近义|worth the money；a good deal\n反义|not worth it；a waste of money\n搭配|absolutely worth it；It's worth it in the end.\n例句|The queue was long, but the coffee was worth it.（队排得久，但咖啡值。）",
+  'on the house': '习语. 店家请客，免费赠送\n释义|字面是"记在店家的账上"，实际指费用由商家承担；多用在餐厅、酒吧、咖啡店\n近义|free of charge；on us（我们请，主语是人）\n反义|at your own expense\n搭配|Drinks are on the house.；a dessert on the house\n例句|Sorry about the wait — your coffee is on the house.（抱歉让你久等，这杯咖啡店里请。）',
+  'snack on': '习语. 随便吃点小食\n释义|不是正餐，垫垫肚子的那种吃；后接吃的东西时接宾语\n近义|pick at something；grab a bite\n搭配|snack on some chips；snack on all day\n例句|I just snacked on some nuts before dinner.（晚饭前我抓了把坚果垫了垫。）',
+  'packed': 'adj. 拥挤的，满座的\n释义|（地方）人非常多；（日程）排得满满当当\n词根|pack 打包、塞入 + -ed 形容词后缀，字面是"被塞满了"\n近义|crowded、jammed、rammed\n反义|empty、quiet\n搭配|a packed lunch box  packed schedule；get packed at noon\n例句|This place gets packed at noon.（这家店中午很挤。）',
+};
+function defineZh(en, type) {
+  if (RICH_ZH[en]) return RICH_ZH[en];
+  return type === 'phrase'
+    ? `习语. ${en}（原型未接释义服务）\n释义|真实产品里这一步由 qwen3.8-flash 生成，并绑定 add_word 工具写入单词本\n搭配|在上面的字幕气泡里双击，可以试着选这几个词`
+    : `n. ${en}（原型未接释义服务）\n释义|真实产品里这一步由 qwen3.8-flash 生成，含词根词缀与近反义词\n例句|Try using "${en}" in your next sentence.（下个句子里就用它试试。）`;
+}
+
+/** 记录遮罩当前这句的词，命中检测与短语拼接都要按原句顺序 */
+let scatterTokens = [];
+let scatterSelected = [];
+
+function openScatter(sentence) {
+  const field = document.getElementById('scatter-field');
+  const tokens = sentence.match(SCATTER_TOKEN_RE) || [];
+  if (!tokens.length) return;
+  scatterTokens = tokens;
+  scatterSelected = [];
+  field.innerHTML = tokens.map((word, i) => {
+    const rnd = seededRandom(word);
+    const tilt = (-7 + rnd() * 14).toFixed(1);
+    const amp = (-6 - rnd() * 5).toFixed(1);
+    const off = ((rnd() - 0.5) * 16).toFixed(1);
+    const dur = (3.6 + rnd() * 1.8).toFixed(2);
+    const delay = (rnd() * -4).toFixed(2);
+    const size = (16 + rnd() * 5).toFixed(1);
+    return `<span class="scatter-word" data-i="${i}" style="--tilt:${tilt}deg;--amp:${amp}px;--off:${off}px;--dur:${dur}s;--delay:${delay}s;--size:${size}px"><b>${esc(word)}</b></span>`;
+  }).join('');
+  paintScatterStates();
+  document.getElementById('scatter-hint').innerHTML =
+    '把这句话拆开了 · <b>点一个词</b>收进单词本，<b>按住拖过连续几个词</b>收成习语';
+  document.getElementById('scatter').classList.add('show');
+}
+function closeScatter() {
+  document.getElementById('scatter')?.classList.remove('show');
+  scatterSelected = [];
+}
+
+/** 双击 AI 字幕气泡 → 打散这句话。内联生词链接自己有单击收录，不从这里走 */
+function scatterWords(el, ev) {
+  if (ev && ev.target.closest('.wlink')) return;
+  // 只取英文那一行：中文译文在 .zh 里，漂到屏上会成一片方块
+  const clone = el.cloneNode(true);
+  clone.querySelectorAll('.zh').forEach(n => n.remove());
+  const sentence = clone.textContent.trim();
+  if (sentence) openScatter(sentence);
+}
+
+/**
+ * 收录一次：先落一条"释义生成中"的记录占位，再由服务（模型）回填 zh。
+ * 对齐 Android 端 WordbookService.add —— 生成失败就不留在库里。
+ */
+function saveScatterTerm(raw) {
+  const en = raw.toLowerCase().trim();
+  if (!en) return;
+  if (saved(en)) { toast('「' + en + '」已在单词本', I.book); return; }
+  const type = en.includes(' ') ? 'phrase' : 'word';
+  const record = {
+    id: 'w' + Date.now() + Math.floor(Math.random() * 99),
+    en, zh: PENDING_ZH, type,
+    src: state.call ? state.call.sid : null,
+    ts: Date.now(), done: false,
+  };
+  state.words.push(record);
+  scatterSelected = [];
+  paintScatterStates();
+  toast('正在生成释义：' + en, I.spark);
+  // 模拟一次 qwen3.8-flash 调用：约一秒后释义写好、词块转为「已收录」绿
+  setTimeout(() => {
+    record.zh = defineZh(en, type);
+    paintScatterStates();
+    const s = sess(record.src);
+    if (s) s.words += 1;
+    toast('已收进单词本：' + en, I.check);
+  }, 900);
+}
+
+function paintScatterStates() {
+  document.querySelectorAll('#scatter-field .scatter-word').forEach(el => {
+    const word = scatterTokens[Number(el.dataset.i)] || '';
+    const key = word.toLowerCase();
+    const hit = state.words.find(w => w.en.toLowerCase() === key);
+    el.classList.toggle('saved', !!hit && hit.zh !== PENDING_ZH);
+    el.classList.toggle('pending', !!hit && hit.zh === PENDING_ZH);
+    el.classList.toggle('sel', scatterSelected.includes(Number(el.dataset.i)));
+  });
+  const hint = document.getElementById('scatter-hint');
+  if (hint && scatterSelected.length >= 2) {
+    hint.innerHTML = '松手收成习语：<b>' + esc(phraseOf(scatterSelected)) + '</b>';
+  } else if (hint) {
+    hint.innerHTML =
+      '把这句话拆开了 · <b>点一个词</b>收进单词本，<b>按住拖过连续几个词</b>收成习语';
+  }
+}
+
+/**
+ * 把划过的下标拼成短语：只取原句里最长的一段连续 token。
+ * 斜着划过两个相隔很远的词时，拼出 "café noon" 这种原文里不存在的短语会污染单词本。
+ */
+function phraseOf(indices) {
+  const s = [...new Set(indices)].sort((a, b) => a - b);
+  let bestStart = 0, bestLen = 1, runStart = 0, runLen = 1;
+  for (let i = 1; i < s.length; i++) {
+    if (s[i] === s[i - 1] + 1) { runLen++; } else { runStart = i; runLen = 1; }
+    if (runLen > bestLen) { bestLen = runLen; bestStart = runStart; }
+  }
+  return Array.from({ length: bestLen }, (_, i) => scatterTokens[s[bestStart + i]]).join(' ').toLowerCase();
+}
+
+const hitToken = (x, y) => {
+  const el = document.elementFromPoint(x, y)?.closest('.scatter-word');
+  return el ? Number(el.dataset.i) : null;
+};
+
+/* 手势：点选单词 / 拖选短语 / 从屏幕侧边划入关闭。
+   与 Compose 端一样只挂一个处理器，避免多个手势检测器互抢事件。 */
+function bindScatterGestures() {
+  const field = document.getElementById('scatter-field');
+  const veilEl = document.getElementById('scatter');
+  let tracking = false, downX = 0, downY = 0, fromEdge = false;
+
+  veilEl.addEventListener('pointerdown', e => {
+    if (e.target.closest('.scatter-close')) return;
+    tracking = true;
+    downX = e.clientX; downY = e.clientY;
+    const w = veilEl.getBoundingClientRect().width;
+    fromEdge = e.clientX - veilEl.getBoundingClientRect().left < 24 ||
+      veilEl.getBoundingClientRect().right - e.clientX < 24;
+    scatterSelected = [];
+    const i = hitToken(e.clientX, e.clientY);
+    if (i !== null) scatterSelected.push(i);
+    paintScatterStates();
+  });
+  veilEl.addEventListener('pointermove', e => {
+    if (!tracking) return;
+    const i = hitToken(e.clientX, e.clientY);
+    if (i !== null && !scatterSelected.includes(i)) {
+      scatterSelected.push(i);
+      paintScatterStates();
+    }
+    // 侧边划入：横向位移远大于纵向，才认定是「退出」而不是斜着选词
+    const dx = e.clientX - downX;
+    if (fromEdge && Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(e.clientY - downY)) {
+      tracking = false;
+      closeScatter();
+    }
+  });
+  const finish = e => {
+    if (!tracking) return;
+    tracking = false;
+    if (e.target.closest('.scatter-close')) return;
+    const picked = scatterSelected.slice();
+    if (!picked.length) return;                       // 只划过空白：什么也不做，别误收录
+    if (picked.length >= 2) saveScatterTerm(phraseOf(picked));
+    else saveScatterTerm(scatterTokens[picked[0]]);
+  };
+  veilEl.addEventListener('pointerup', finish);
+  veilEl.addEventListener('pointercancel', () => { tracking = false; });
+  field.addEventListener('click', e => e.preventDefault());
+}
+
+/* Esc 关闭：与 Android 端「返回键先收遮罩、否则才挂断」同一分层退出 */
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && document.getElementById('scatter').classList.contains('show')) {
+    closeScatter();
+  }
+});
 
 const fmtClock = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 
@@ -653,9 +875,14 @@ function wordSheet(id) {
   if (!w) return;
   const s = sess(w.src);
   const t = T(s ? s.t : state.user.teacher);
+  // 副标题只放主释义；词根/近义/反义等分条在下面展开
+  // （全局「添加单词本」服务把 zh 写成多行文本，格式与 Android 端 model/WordZh.kt 同一约定）
+  const rows = zhSections(w.zh);
   openSheet(`<div class="grab"></div>
     <div style="font-size:26px;font-weight:700;letter-spacing:-.6px">${esc(w.en)}</div>
-    <p style="margin:4px 0 14px">${esc(w.zh)}</p>
+    <p style="margin:4px 0 14px">${esc(zhMain(w.zh))}</p>
+    ${rows.length ? `<div class="zh-rows">${rows.map(r =>
+      `<div class="r"><span class="k">${esc(r.k)}</span><span class="v">${esc(r.v)}</span></div>`).join('')}</div>` : ''}
     <div style="display:flex;gap:8px;margin-bottom:16px">
       <span class="chip ${w.type === 'phrase' ? '' : 'on'}">${w.type === 'phrase' ? '习语' : '单词'}</span>
       <span class="chip">${ago(w.ts)}收录</span>
@@ -689,6 +916,7 @@ function init() {
     d.className = 'screen';
     box.appendChild(d);
   });
+  bindScatterGestures();
   go('splash');
 }
 init();

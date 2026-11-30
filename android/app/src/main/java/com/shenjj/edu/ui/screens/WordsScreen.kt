@@ -38,6 +38,7 @@ import com.shenjj.edu.data.WordFilter
 import com.shenjj.edu.data.local.WordCounts
 import com.shenjj.edu.model.TeacherCatalog
 import com.shenjj.edu.model.WordKind
+import com.shenjj.edu.model.WordZh
 import com.shenjj.edu.ui.Fmt
 import com.shenjj.edu.ui.components.Chip
 import com.shenjj.edu.ui.components.DarkButton
@@ -46,9 +47,11 @@ import com.shenjj.edu.ui.components.GhostButton
 import com.shenjj.edu.ui.components.InfoChip
 import com.shenjj.edu.ui.components.LocalToast
 import com.shenjj.edu.ui.components.SheetContent
+import com.shenjj.edu.ui.components.SheetDivider
 import com.shenjj.edu.ui.components.SheetOption
 import com.shenjj.edu.ui.components.TalkFlowSheet
 import com.shenjj.edu.ui.components.WordCell
+import com.shenjj.edu.ui.components.WordZhSections
 import com.shenjj.edu.ui.components.tabBarBottomInset
 import com.shenjj.edu.ui.nav.AuthState
 import com.shenjj.edu.ui.nav.appViewModel
@@ -206,14 +209,23 @@ fun WordsScreen(
         ) {
             sheetWord?.let { item ->
                 val teacher = TeacherCatalog.byId(item.session?.teacherId ?: defaultTeacherId)
-                SheetContent(title = item.word.en, subtitle = item.word.zh) {
+                // 副标题只放主释义；词根/近义/反义等分条在下面展开
+                // （全局「添加单词本」服务生成的 zh 是多行文本，见 model/WordZh）
+                SheetContent(title = item.word.en, subtitle = WordZh.main(item.word.zh)) {
                     Row(
                         modifier = Modifier.padding(top = 4.dp, bottom = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         InfoChip(text = WordKind.fromName(item.word.kind).label)
                         InfoChip(text = "${Fmt.ago(item.word.createdAt)}收录")
+                        InfoChip(text = "复习 ${item.word.reviewCount} 次")
                         if (item.word.mastered) DoneChip()
+                    }
+
+                    val sections = WordZh.sections(item.word.zh)
+                    if (sections.isNotEmpty()) {
+                        WordZhSections(zh = item.word.zh)
+                        SheetDivider(indent = 0.dp)
                     }
 
                     SheetOption(

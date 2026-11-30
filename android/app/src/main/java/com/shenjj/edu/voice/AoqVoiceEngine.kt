@@ -28,6 +28,14 @@ sealed interface AoqEvent {
     /** AI 一轮结束（response.done） */
     data object ResponseDone : AoqEvent
 
+    /**
+     * 模型决定调用工具。本轮只绑定 `add_word`（添加到单词本）。
+     *
+     * @param callId 回写结果时必须原样带上，用于关联这次调用
+     * @param argumentsJson 完整入参的 JSON 字符串，如 `{"en":"dance"}`
+     */
+    data class FunctionCall(val callId: String, val name: String, val argumentsJson: String) : AoqEvent
+
     /** 连接状态变化 */
     data class Status(val connected: Boolean) : AoqEvent
 
@@ -57,6 +65,27 @@ class AoqVoiceEngine(private val context: Context) {
 
     private var pendingInstructions = ""
     private var pendingVoice = DEFAULT_VOICE
+
+    /**
+     * 已出现但参数还没写完的 function_call：call_id → 函数名。
+     * `response.output_item.added` 先到、`response.function_call_arguments.done` 后到，
+     * 前者带 name 而后者理论上也可能缺 —— 存下来两边兜底，别把工具调用整条丢掉。
+     */
+    private val pendingCalls = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * 本轮响应是否仍在生成（response.created 起、response.done 止）。
+     *
+     * 客户端事件文档明确：server_vad 模式下「有响应正在生成时不允许重复触发 response.create」。
+     * 而 function_call 的参数完成事件通常还在首轮响应之内 —— 工具执行完立刻发二轮推理
+     * 会直接被服务端拒绝，所以这里把请求挂起，等 response.done 再补发。
+     */
+    @Volatile
+    private var responseInProgress = false
+
+    /** 工具结果已写好、正等本轮响应结束的信号 */
+    @Volatile
+    private var pendingToolRound = false
 
     private val _events = MutableSharedFlow<AoqEvent>(extraBufferCapacity = 128)
     val events: SharedFlow<AoqEvent> = _events.asSharedFlow()
@@ -240,6 +269,9 @@ class AoqVoiceEngine(private val context: Context) {
             put("instructions", pendingInstructions)
             put("input_audio_format", "pcm")
             put("output_audio_format", "pcm")
+            // Function Calling：学生口述「把 dance 添加到生词本」时由模型自己决定调用。
+            // 服务端事件里 function_call 部分不会送入 TTS，所以不会打断语音节奏。
+            put("tools", JSONArray().put(addWordTool()))
             put(
                 "turn_detection",
                 JSONObject()
@@ -249,8 +281,85 @@ class AoqVoiceEngine(private val context: Context) {
             )
         }
         val json = JSONObject().put("type", "session.update").put("session", session).toString()
-        Log.i(TAG, "session.update → voice=$pendingVoice model=${BuildConfig.AOQ_MODEL}")
+        Log.i(TAG, "session.update → voice=$pendingVoice model=${BuildConfig.AOQ_MODEL} tools=add_word")
         sendRaw(json)
+    }
+
+    /**
+     * `add_word` 的 input_schema：只需要一个 `en` 词条。
+     *
+     * 释义、类型、收录时间都不在这里生成 —— 客户端拿到 en 后交给全局
+     * [com.shenjj.edu.service.WordbookService]，由它调 qwen3.8-flash 补齐再入库。
+     */
+    private fun addWordTool() = JSONObject()
+        .put("type", "function")
+        .put(
+            "function",
+            JSONObject()
+                .put("name", TOOL_ADD_WORD)
+                .put("description", "把学生口述的英文单词或习惯短语添加到他/她的单词本")
+                .put(
+                    "parameters",
+                    JSONObject()
+                        .put("type", "object")
+                        .put(
+                            "properties",
+                            JSONObject()
+                                .put(
+                                    "en",
+                                    JSONObject()
+                                        .put("type", "string")
+                                        .put("title", "英文词条")
+                                        .put(
+                                            "description",
+                                            "学生要收录的单词或习惯短语，例如 dance / on the house",
+                                        ),
+                                ),
+                        )
+                        .put("required", JSONArray().put("en")),
+                ),
+        )
+
+    /**
+     * 写回工具执行结果（`conversation.item.create` + `function_call_output`）。
+     * [outputJson] 必须是 JSON 字符串，见客户端事件文档。
+     */
+    fun sendFunctionCallOutput(callId: String, outputJson: String) {
+        val json = JSONObject()
+            .put("type", "conversation.item.create")
+            .put(
+                "item",
+                JSONObject()
+                    .put("type", "function_call_output")
+                    .put("call_id", callId)
+                    .put("output", outputJson),
+            )
+            .toString()
+        Log.i(TAG, "function_call_output → call_id=$callId")
+        sendRaw(json)
+    }
+
+    /**
+     * 触发二轮推理：模型读到工具结果后用一句话向学生的语音确认。
+     *
+     * server_vad 模式下只在「等待下一轮输入」时允许手动调用，本轮响应还在生成就发过去
+     * 会被服务端判为重复触发，所以这里挂起，等 [handleData] 收到 response.done 再补发。
+     */
+    fun createResponse() {
+        if (responseInProgress) {
+            pendingToolRound = true
+            Log.i(TAG, "response.create 延后：本轮响应仍在生成")
+            return
+        }
+        Log.i(TAG, "response.create（工具结果二轮）")
+        sendRaw(JSONObject().put("type", "response.create").toString())
+    }
+
+    /** 本轮响应结束，补发被挂起的工具二轮推理 */
+    private fun flushPendingToolRound() {
+        if (!pendingToolRound) return
+        pendingToolRound = false
+        createResponse()
     }
 
     private fun handleData(bytes: ByteArray?) {
@@ -286,22 +395,58 @@ class AoqVoiceEngine(private val context: Context) {
             "response.audio_transcript.done" ->
                 emit(AoqEvent.AiDone(obj.optString("transcript")))
 
-            // 正常的逐包音频与输出项事件无需日志，避免每个音频块都落入兜底分支。
-            "response.audio.delta", "response.output_item.added" -> Unit
+            // 正常的逐包音频无需日志，避免每个音频块都落入兜底分支。
+            "response.audio.delta" -> Unit
+
+            // Function Calling 的输出项：item.type=function_call 时记下 call_id/name，
+            // 万一 arguments.done 少带字段，还能靠它补齐（文档里两处都给了这两个字段）
+            "response.output_item.added" -> {
+                val item = obj.optJSONObject("item")
+                if (item?.optString("type") == "function_call") {
+                    val callId = item.optString("call_id")
+                    pendingCalls[callId] = item.optString("name")
+                    Log.i(TAG, "function_call item added name=${pendingCalls[callId]}")
+                }
+            }
+
+            // 参数输出完成 = 客户端执行工具的信号；结果写回后靠 response.create 二轮推理
+            "response.function_call_arguments.done" -> {
+                val callId = obj.optString("call_id")
+                if (callId.isEmpty()) {
+                    Log.w(TAG, "function_call_arguments.done 缺 call_id，忽略")
+                    return
+                }
+                emit(
+                    AoqEvent.FunctionCall(
+                        callId = callId,
+                        name = obj.optString("name").ifBlank { pendingCalls[callId].orEmpty() },
+                        argumentsJson = obj.optString("arguments"),
+                    ),
+                )
+                pendingCalls.remove(callId)
+            }
 
             // VAD 只报事件、不触发推理 = 模型认为这不是有效轮次，是"没声音"最常见的形态
             "input_audio_buffer.speech_started" -> Log.i(TAG, "VAD 检测到语音开始")
             "input_audio_buffer.speech_stopped" ->
                 Log.i(TAG, "VAD 检测到语音结束 reason=${obj.optString("reason")}")
 
-            "response.created" -> Log.i(TAG, "模型开始生成响应")
+            "response.created" -> {
+                responseInProgress = true
+                Log.i(TAG, "模型开始生成响应")
+            }
 
             "response.content_part.added" ->
                 Log.i(TAG, "response content type=${obj.optJSONObject("part")?.optString("type")}")
 
             "response.audio.done" -> Log.i(TAG, "服务端本轮音频生成完成")
 
-            "response.done" -> emit(AoqEvent.ResponseDone)
+            "response.done" -> {
+                responseInProgress = false
+                emit(AoqEvent.ResponseDone)
+                // 工具结果已写好、正等这一刻的，补发二轮推理
+                flushPendingToolRound()
+            }
 
             "error" -> {
                 val err = obj.optJSONObject("error")
@@ -420,5 +565,8 @@ class AoqVoiceEngine(private val context: Context) {
 
         /** Opus 码率，单位为 bps。 */
         private const val OPUS_BITRATE = 32000
+
+        /** 实时语音侧唯一绑定的工具：添加到单词本。与 [com.shenjj.edu.service.WordbookService] 对应 */
+        const val TOOL_ADD_WORD = "add_word"
     }
 }

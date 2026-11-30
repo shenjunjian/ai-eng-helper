@@ -70,6 +70,14 @@ val SheetScrim = Color(0x660B0C0F)
 /** 挂断总结遮罩 rgba(11,12,15,.42) */
 val VeilScrim = Color(0x6B0B0C0F)
 
+/**
+ * 打散字幕遮罩的毛玻璃 tint。
+ *
+ * 比 [.VeilScrim] 更暗一档：那层遮罩中央只有一个 spinner，这层要在其上读清十几个白字单词，
+ * 采样到的字幕气泡（白底）不压暗就会糊成一片。
+ */
+val ScatterVeilTint = Color(0xB30B0C0F)
+
 /** Toast 底 rgba(17,19,24,.92) */
 val ToastBg = Color(0xEB111318)
 

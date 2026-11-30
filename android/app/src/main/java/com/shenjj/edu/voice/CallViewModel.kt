@@ -14,14 +14,20 @@ import com.shenjj.edu.model.MessageRole
 import com.shenjj.edu.model.Teacher
 import com.shenjj.edu.model.TeacherCatalog
 import com.shenjj.edu.model.WordKind
+import com.shenjj.edu.model.WordZh
+import com.shenjj.edu.service.WordbookService
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 
 /** 通话页进入参数（都来自路由，可空/缺省表示「新建自由对话」） */
 data class CallArgs(
@@ -48,6 +54,8 @@ data class CallUiState(
     val captions: List<Caption> = emptyList(),
     /** 已收进单词本的词条（小写英文），用于把内联词渲染成「已收录」态 */
     val savedTerms: Set<String> = emptySet(),
+    /** 正在生成释义、还没入库的词条（小写英文），打散遮罩里显示为半透明带省略号 */
+    val pendingTerms: Set<String> = emptySet(),
     val teacher: Teacher = TeacherCatalog.ALL.first(),
     val mode: ChatMode = ChatMode.TEACHING,
     val bilingual: Boolean = true,
@@ -72,12 +80,24 @@ class CallViewModel(
 ) : AndroidViewModel(app) {
 
     private val repository: AppRepository = (app as TalkFlowApp).repository
+
+    /** 全局「添加单词本」服务：打散遮罩的点选/拖选与语音 add_word 工具都走它 */
+    private val wordbookService: WordbookService = (app as TalkFlowApp).wordbookService
     private val tokenClient = AoqTokenClient()
     private val engine = AoqVoiceEngine(app)
     private val titleSummarizer = SessionTitleSummarizer()
 
     private val _state = MutableStateFlow(CallUiState())
     val state: StateFlow<CallUiState> = _state
+
+    /**
+     * 一次性提示（收录成功 / 已在单词本 / 释义生成失败）。
+     *
+     * 工具调用发生在引擎事件流里、不在 UI 的调用栈上，没法像内联词那样由点击处直接弹 toast，
+     * 所以开一条窄流让 [com.shenjj.edu.ui.screens.CallScreen] 收集后转成 LocalToast。
+     */
+    private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
 
     private var timerJob: Job? = null
     private var eventJob: Job? = null
@@ -86,6 +106,16 @@ class CallViewModel(
     /** 本轮用户说的话，response.done 时与 AI 回复一起落库 */
     private var pendingUserText: String? = null
     private var started = false
+
+    /**
+     * 已落库的最后一条 AI 字幕 id。
+     *
+     * 绑了工具后，一轮用户输入可能对应**两次** response.done：工具那一轮只有 function_call、
+     * 没有 message 文本，此时字幕里最后一条 AI 仍是上一轮那条 —— 不加这道闸就会把
+     * 同一条回复重复写进 messages。跳过时 pendingUserText 也留在原处，
+     * 等真正产生新回复的那一轮（工具结果的二轮确认）与它一起落库，顺序仍然正确。
+     */
+    private var lastPersistedCaptionId = 0L
 
     /** 进入通话页后调用一次：解析会话 → 取凭证 → 建连 */
     fun start() {
@@ -180,8 +210,17 @@ class CallViewModel(
     private fun buildTranscript(captions: List<Caption>): String =
         captions.joinToString("\n") { c ->
             val who = if (c.role == MessageRole.USER) "学生" else "老师"
-            "$who：${INLINE_WORD_REGEX.replace(c.en, "$1").trim()}"
+            "$who：${plainText(c.en)}"
         }
+
+    /**
+     * 剥掉 `[[english|中文释义|word]]` 内联标记，只留可读的英文句子。
+     *
+     * 打散字幕遮罩要用它：漂浮的是**这句话本身**，标记里的中文释义与方括号不该
+     * 被当成单词漂在屏幕上（否则 `word`、`phrase` 这类字面量还会被点着收录）。
+     */
+    fun plainText(captionEn: String): String =
+        INLINE_WORD_REGEX.replace(captionEn, "$1").trim()
 
     /**
      * 降级标题：AI 总结不可用时（无网络/超时/未配 Key）保证会话仍有个像样的名字。
@@ -233,6 +272,42 @@ class CallViewModel(
         viewModelScope.launch {
             repository.saveWord(en = en, zh = zh, kind = kind, sessionId = sessionId.ifBlank { null })
             _state.update { it.copy(savedTerms = it.savedTerms + en.lowercase()) }
+        }
+    }
+
+    /**
+     * 打散遮罩里点选/拖选出的词条 → 走全局「添加单词本」服务。
+     *
+     * 与语音 add_word 工具同一条链路（释义由 qwen3.8-flash 生成），只是提示直接在本方法里发，
+     * 而工具那条要从引擎事件流上发。遮罩提交后不关闭，所以三种结果都要给出反馈，
+     * 否则用户不知道这词到底收没收。
+     */
+    fun addScatteredTerm(term: String) {
+        val display = wordbookService.normalize(term)
+        if (display.isEmpty()) return
+        // 状态集合一律用小写：遮罩里拿 token.text.lowercase() 比对，
+        // 而 normalize 会保留 iPhone/New York 的大写，混用会让「已收录」态永不命中
+        val key = display.lowercase()
+        if (key in _state.value.pendingTerms || key in _state.value.savedTerms) return
+        val sessionId = _state.value.sessionId
+        _state.update { it.copy(pendingTerms = it.pendingTerms + key) }
+        viewModelScope.launch {
+            val result = wordbookService.add(term, sessionId.ifBlank { null })
+            _state.update { state ->
+                val pending = state.pendingTerms - key
+                when (result) {
+                    is WordbookService.AddWordResult.Saved ->
+                        state.copy(pendingTerms = pending, savedTerms = state.savedTerms + key)
+
+                    else -> state.copy(pendingTerms = pending)
+                }
+            }
+            val message = when (result) {
+                is WordbookService.AddWordResult.Saved -> "已收进单词本：${result.word.en}"
+                WordbookService.AddWordResult.Duplicate -> "「$key」已在单词本"
+                is WordbookService.AddWordResult.Failure -> result.reason
+            }
+            _toastEvents.emit(message)
         }
     }
 
@@ -305,10 +380,62 @@ class CallViewModel(
 
             AoqEvent.ResponseDone -> persistTurn()
 
+            is AoqEvent.FunctionCall -> onFunctionCall(event)
+
             is AoqEvent.Failure -> _state.update {
                 it.copy(phase = CallPhase.Failed, error = event.reason)
             }
         }
+    }
+
+    // ---------- 实时语音的工具调用 ----------
+
+    /**
+     * 学生口述「把 dance 添加到生词本」→ 模型调 `add_word`。
+     *
+     * 这里只负责把 en 交给全局 [WordbookService]（释义由 qwen3.8-flash 生成、入库由它完成），
+     * 再按协议把结果写回 conversation.item.create + response.create 触发二轮推理，
+     * 让老师用一句口语确认结果 —— 与字幕内联标记那条收录路径共用同一个服务，逻辑不分叉。
+     */
+    private suspend fun onFunctionCall(event: AoqEvent.FunctionCall) {
+        if (event.name != AoqVoiceEngine.TOOL_ADD_WORD) {
+            // 未知工具也要回写，否则模型一直等结果、本轮悬停
+            replyTool(event.callId, JSONObject().put("error", "unknown_tool").toString())
+            return
+        }
+        val en = runCatching { JSONObject(event.argumentsJson).optString("en") }
+            .getOrNull()
+            .orEmpty()
+
+        val output = when (val result = wordbookService.add(en, _state.value.sessionId.ifBlank { null })) {
+            is WordbookService.AddWordResult.Saved -> {
+                _state.update { it.copy(savedTerms = it.savedTerms + result.word.en.lowercase()) }
+                _toastEvents.tryEmit("已收进单词本：${result.word.en}")
+                JSONObject()
+                    .put("added", true)
+                    .put("en", result.word.en)
+                    // 老师只需要知道词条和一句主释义，完整分条释义留给单词本
+                    .put("meaning", WordZh.summary(result.word.zh, 40))
+            }
+
+            WordbookService.AddWordResult.Duplicate -> {
+                _toastEvents.tryEmit("「$en」已在单词本")
+                JSONObject().put("added", false).put("reason", "already")
+            }
+
+            is WordbookService.AddWordResult.Failure -> {
+                _toastEvents.tryEmit(result.reason)
+                JSONObject().put("added", false).put("reason", result.reason)
+            }
+        }.toString()
+
+        replyTool(event.callId, output)
+    }
+
+    /** 回写工具结果并触发二轮推理 */
+    private fun replyTool(callId: String, outputJson: String) {
+        engine.sendFunctionCallOutput(callId, outputJson)
+        engine.createResponse()
     }
 
     private fun startTimer() {
@@ -376,12 +503,15 @@ class CallViewModel(
         if (sessionId.isBlank()) return
         val ai = _state.value.captions.lastOrNull { it.role == MessageRole.AI } ?: return
         if (ai.en.isBlank()) return
+        // 工具轮次没有新文本，最后一条 AI 还是上一轮那条：跳过，别重复落库
+        if (ai.id == lastPersistedCaptionId) return
         repository.saveTurn(
             sessionId = sessionId,
             userText = pendingUserText,
             aiEn = ai.en,
             aiZh = ai.zh,
         )
+        lastPersistedCaptionId = ai.id
         pendingUserText = null
     }
 
@@ -410,6 +540,13 @@ class CallViewModel(
             append("在英文文本中用 [[english|中文释义|word]] 或 [[english|中文释义|phrase]] 的形式内联标记，")
             append("每次回复最多标记 2 个，标记不要影响句子本身的通顺；")
             append("这些标记只用于字幕展示，不要在语音里读出方括号或中文释义。")
+            // 语音收录入口：学生明确要求加词时才调工具，别把每个生词都自作主张塞进单词本
+            append("工具要求：当学生明确说「把 X 添加到生词本/单词本」「记住 X 这个词」这类请求时，")
+            append("调用 add_word 工具，en 填学生提到的那个英文单词或习惯短语；")
+            append("只在学生明确要求收录时调用，不要主动把对话里出现的生词加进去；")
+            append("工具会返回是否收录成功，收到结果后用一句口语向学生确认（成功就说已记下，")
+            append("已存在就说明早就记过了，失败就说一句没记上待会儿再试），")
+            append("不要把 JSON 或字段名读出来。")
             append("除标记外，回复内容全部使用英语，不要输出整句中文翻译。")
         }
     }

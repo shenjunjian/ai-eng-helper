@@ -7,6 +7,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -68,6 +69,8 @@ import com.shenjj.edu.ui.components.SheetContent
 import com.shenjj.edu.ui.components.SheetOption
 import com.shenjj.edu.ui.components.TalkFlowSheet
 import com.shenjj.edu.ui.components.TeacherAvatar
+import com.shenjj.edu.ui.components.WordScatterOverlay
+import com.shenjj.edu.ui.components.splitCaptionTokens
 import com.shenjj.edu.ui.theme.AppBg
 import com.shenjj.edu.ui.theme.AppSurface
 import com.shenjj.edu.ui.theme.Hot
@@ -82,6 +85,8 @@ import com.shenjj.edu.voice.CallPhase
 import com.shenjj.edu.voice.CallUiState
 import com.shenjj.edu.voice.CallViewModel
 import com.shenjj.edu.voice.Caption
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeSource
 
 /**
  * 实时对话页（原型 call）。
@@ -125,14 +130,27 @@ fun CallScreen(
         if (permissionGranted) vm.start() else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
     }
 
-    // 系统返回键等同挂断：结算后返回首页，而不是把通话留在后台
-    BackHandler { vm.hangup(onExit) }
+    // 语音 add_word 工具的收录结果：工具调用发生在引擎事件流上，由 ViewModel 转成提示下发
+    LaunchedEffect(vm) {
+        vm.toastEvents.collect { toast.show(it) }
+    }
+
+    // 打散字幕遮罩：记的是剥掉内联标记后的这句话，null 即未打开
+    var scatterSentence by remember { mutableStateOf<String?>(null) }
+    // 遮罩的毛玻璃采样源。挂在整页内容上：遮罩是它的兄弟节点而非子节点，不会自采样
+    val hazeState = remember { HazeState() }
+
+    // 系统返回键：遮罩开着就先收掉遮罩，否则等同挂断（结算后返回首页）
+    BackHandler {
+        if (scatterSentence != null) scatterSentence = null else vm.hangup(onExit)
+    }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(AppBg)
-            .statusBarsPadding(),
+            .statusBarsPadding()
+            .hazeSource(hazeState),
     ) {
         CallHeader(
             state = state,
@@ -170,10 +188,31 @@ fun CallScreen(
                 vm.saveInlineWord(en, zh, kind)
                 toast.show("已收进单词本：$en")
             },
+            // 双击 AI 字幕 → 把这句话打散成漂浮的单词，进全屏选词遮罩
+            onScatter = { caption ->
+                // 流式中的半句话不打散：字还在往外蹦，漂出来的词会一边排布一边跳，
+                // 而且这时句子里的生词标记可能只写了一半，剥不干净
+                if (!caption.streaming) {
+                    val sentence = vm.plainText(caption.en)
+                    if (sentence.isNotBlank()) scatterSentence = sentence
+                }
+            },
             modifier = Modifier.weight(1f),
         )
 
         CallFoot(onHangup = { vm.hangup(onExit) })
+    }
+
+    // 打散字幕遮罩。与 Column 互为兄弟节点：Column 是 hazeSource，遮罩采样它做毛玻璃
+    scatterSentence?.let { sentence ->
+        WordScatterOverlay(
+            tokens = remember(sentence) { splitCaptionTokens(sentence) },
+            hazeState = hazeState,
+            savedTerms = state.savedTerms,
+            pendingTerms = state.pendingTerms,
+            onPick = vm::addScatteredTerm,
+            onDismiss = { scatterSentence = null },
+        )
     }
 
     // 建连失败/无权限的覆盖层
@@ -375,6 +414,7 @@ private fun CtrlStrip(
 private fun CaptionList(
     state: CallUiState,
     onWordClick: (String, String, WordKind) -> Unit,
+    onScatter: (Caption) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
@@ -410,6 +450,7 @@ private fun CaptionList(
                 showZh = !state.immersive && state.bilingual,
                 savedTerms = state.savedTerms,
                 onWordClick = onWordClick,
+                onScatter = onScatter,
             )
         }
     }
@@ -425,6 +466,7 @@ private fun CaptionBubble(
     showZh: Boolean,
     savedTerms: Set<String>,
     onWordClick: (String, String, WordKind) -> Unit,
+    onScatter: (Caption) -> Unit,
 ) {
     val isMe = caption.role == MessageRole.USER
     val shape = RoundedCornerShape(
@@ -447,6 +489,20 @@ private fun CaptionBubble(
                 .background(if (isMe) Ink else AppSurface)
                 .then(
                     if (isMe) Modifier else Modifier.border(1.dp, Line, shape),
+                )
+                // 只有 AI 气泡响应双击：学生自己的话里没有值得收录的新词。
+                // 子节点的 Text 链接先拿到事件，所以内联词单击收录不受影响。
+                .then(
+                    if (isMe) {
+                        Modifier
+                    } else {
+                        Modifier.combinedClickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                            onDoubleClick = { onScatter(caption) },
+                        )
+                    },
                 )
                 .padding(horizontal = 15.dp, vertical = 12.dp),
         ) {
@@ -512,7 +568,8 @@ private fun CallFoot(onHangup: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            text = "点对话里带颜色的词，收进单词本并记下来源会话",
+            // 两条收录入口都要在页面上说清楚，否则没人知道可以双击
+            text = "点带颜色的词直接收录 · 双击 AI 字幕可拆词收录",
             style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
             color = Muted,
             textAlign = TextAlign.Center,

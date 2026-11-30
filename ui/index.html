@@ -193,6 +193,11 @@ select.field{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg 
 .word-zh{font-size:13px;color:var(--ink-2);margin-top:2px}
 .word-src{font-size:11.5px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:4px;cursor:pointer}
 .word-src:hover{color:var(--spark)}
+/* 词条详情的释义分条：全局「添加单词本」服务把词根/近义/反义都写进 zh，这里按行拆开 */
+.zh-rows{display:flex;flex-direction:column;gap:9px;margin:2px 0 16px}
+.zh-rows .r{display:flex;gap:10px}
+.zh-rows .k{flex:none;width:34px;font-size:10.5px;font-weight:700;color:var(--muted);padding-top:3px}
+.zh-rows .v{flex:1;font-size:13px;line-height:1.55;color:var(--ink-2)}
 .tag{font-size:10.5px;font-weight:700;padding:3px 8px;border-radius:999px;background:var(--spark-soft);color:#C7502A;flex:none}
 .tag.phrase{background:#EDE9FE;color:#6D28D9}
 .tag.done{background:#E8F7EF;color:var(--ok)}
@@ -210,6 +215,49 @@ select.field{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg 
 .sheet h3{font-size:18px;font-weight:700;letter-spacing:-.3px;margin-bottom:2px}
 .sheet .opt{display:flex;align-items:center;gap:12px;padding:14px 0;position:relative;cursor:pointer}
 .sheet .opt+.opt::before{content:'';position:absolute;top:0;left:50px;right:0;height:1px;background:var(--line)}
+
+/*
+ * 打散字幕遮罩：双击 AI 字幕后，整句话被打散成漂浮的单词供点选/拖选。
+ * z-index 235 —— 必须低于 toast(240)：收录结果提示要浮在遮罩之上看得见；
+ * 也低于挂断 veil(250)：那层是模态等待态，语义上就该压住选词层。
+ */
+.scatter-veil{
+  position:absolute;inset:0;z-index:235;display:none;flex-direction:column;
+  background:rgba(11,12,15,.70);
+  -webkit-backdrop-filter:blur(18px) saturate(160%);backdrop-filter:blur(18px) saturate(160%);
+}
+.scatter-veil.show{display:flex;animation:scatterIn .26s ease}
+@keyframes scatterIn{from{opacity:0}to{opacity:1}}
+.scatter-head{padding:60px 22px 0;display:flex;align-items:flex-start;gap:12px;flex:none}
+.scatter-hint{flex:1;font-size:12px;line-height:1.5;color:rgba(255,255,255,.62)}
+.scatter-hint b{color:#fff;font-weight:600}
+.scatter-close{
+  width:32px;height:32px;border-radius:50%;border:none;flex:none;cursor:pointer;
+  background:rgba(255,255,255,.14);color:#fff;display:flex;align-items:center;justify-content:center;
+}
+.scatter-field{
+  flex:1;display:flex;flex-wrap:wrap;align-content:center;justify-content:center;
+  gap:6px 10px;padding:14px 22px;overflow:hidden;touch-action:none;user-select:none;cursor:crosshair;
+}
+/*
+ * 两层结构：外层负责上下浮、内层负责倾斜。
+ * keyframes 只动画 transform 的 translateY，才能平滑插值；
+ * --tilt/--amp/--dur/--delay 逐个词注入，整句读起来像"被打散了"。
+ */
+.scatter-word{
+  animation:scatterFloat var(--dur,4.2s) ease-in-out var(--delay,0s) infinite alternate;
+  cursor:pointer;border-radius:10px;padding:4px 2px;
+}
+@keyframes scatterFloat{from{transform:translateY(0)}to{transform:translateY(var(--amp,-5px))}}
+.scatter-word b{
+  display:block;font-size:var(--size,17px);font-weight:700;letter-spacing:-.3px;line-height:1.2;
+  color:rgba(255,255,255,.92);transform:rotate(var(--tilt,0deg)) translateY(var(--off,0px));
+  transition:color .2s,background .2s;
+}
+.scatter-word.sel b{background:rgba(255,122,80,.34);color:#fff}
+.scatter-word.saved b{color:var(--ok);font-weight:600}
+.scatter-word.pending b{color:rgba(255,255,255,.34)}
+.scatter-foot{padding:0 26px 28px;flex:none;text-align:center;font-size:11px;color:rgba(255,255,255,.42)}
 
 /* 挂断总结遮罩 */
 .veil{position:absolute;inset:0;z-index:250;background:rgba(11,12,15,.42);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;opacity:0;pointer-events:none;transition:opacity .26s}
@@ -268,6 +316,18 @@ select.field{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg 
   <div class="home-indicator"></div>
   <div class="scrim" id="scrim" onclick="closeSheet()"></div>
   <div class="sheet" id="sheet"></div>
+  <!-- 打散字幕遮罩：词块由 app.js 的 scatterWords 注入 -->
+  <div class="scatter-veil" id="scatter">
+    <div class="scatter-head">
+      <div class="scatter-hint" id="scatter-hint"></div>
+      <button class="scatter-close" onclick="closeScatter()" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="scatter-field" id="scatter-field"></div>
+    <div class="scatter-foot">选完不关，可继续挑 · 返回或从侧边划入退出</div>
+  </div>
+
   <div class="toast" id="toast"></div>
   <div class="veil" id="veil">
     <div class="veil-card">

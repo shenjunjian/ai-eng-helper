@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -21,6 +22,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -29,6 +31,7 @@ import com.shenjj.edu.data.local.WordWithSession
 import com.shenjj.edu.model.Teacher
 import com.shenjj.edu.model.TeacherCatalog
 import com.shenjj.edu.model.WordKind
+import com.shenjj.edu.model.WordZh
 import com.shenjj.edu.ui.Fmt
 import com.shenjj.edu.ui.theme.AppSurface
 import com.shenjj.edu.ui.theme.Ink
@@ -230,10 +233,13 @@ fun WordCell(
             )
             WordTag(kind = kind, done = w.mastered)
         }
+        // 列表行只放主释义：添加单词本服务生成的 zh 是多行文本（词根/近义/反义…），
+        // 完整内容在词条详情里分区展开，避免列表被撑高。
         Text(
-            text = w.zh,
+            text = WordZh.summary(w.zh),
             style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
             color = Ink2,
+            maxLines = 2,
             modifier = Modifier.padding(top = 2.dp),
         )
         Row(
@@ -261,6 +267,52 @@ fun WordCell(
                 style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.5.sp),
                 color = if (onSourceClick != null && sourceTitle != null) Spark else Muted,
             )
+        }
+    }
+}
+
+/**
+ * 词条详情里的释义分区。
+ *
+ * 全局「添加单词本」服务让模型把词根/词缀、近义、反义、搭配、例句**全部写进 zh 一个字段**
+ * （行格式约定见 [WordZh]），这里负责按行渲染成「标签 + 内容」的轻量列表。
+ * 字幕内联标记收录的老数据只有一句主释义，分条为空 → 整块不渲染，不占位置。
+ */
+@Composable
+fun WordZhSections(zh: String, modifier: Modifier = Modifier) {
+    val sections = remember(zh) { WordZh.sections(zh) }
+    if (sections.isEmpty()) return
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
+    ) {
+        sections.forEach { section ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = section.label,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.5.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                        letterSpacing = 0.sp,
+                    ),
+                    color = Muted,
+                    modifier = Modifier
+                        .padding(top = 3.dp)
+                        .width(34.dp),
+                )
+                Text(
+                    text = section.content,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontSize = 13.sp,
+                        lineHeight = 20.sp,
+                    ),
+                    color = Ink2,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
     }
 }
